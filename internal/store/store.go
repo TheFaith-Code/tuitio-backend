@@ -25,11 +25,54 @@ type PoolConfig struct {
 }
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	poolMu sync.RWMutex
 
 	statsMu     sync.Mutex
 	statsCached Stats
 	statsAt     time.Time
+}
+
+func (s *Store) currentPool() *pgxpool.Pool {
+	s.poolMu.RLock()
+	defer s.poolMu.RUnlock()
+	return s.pool
+}
+
+// ReloadDatabaseURL replaces the active pool without restarting the process.
+// The old pool remains available briefly for in-flight callers, then closes.
+// A short overlap is intentional for credential rotation windows.
+func (s *Store) ReloadDatabaseURL(ctx context.Context, databaseURL string, opts ...PoolConfig) error {
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return fmt.Errorf("parse database url: %w", err)
+	}
+	cfg.MaxConns = 4
+	if len(opts) > 0 {
+		if opts[0].MaxConns > 0 {
+			cfg.MaxConns = opts[0].MaxConns
+		}
+		if opts[0].MaxConnLifetimeSecs > 0 {
+			cfg.MaxConnLifetime = time.Duration(opts[0].MaxConnLifetimeSecs) * time.Second
+		}
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	if _, err := pool.Exec(ctx, schema); err != nil {
+		pool.Close()
+		return err
+	}
+	s.poolMu.Lock()
+	old := s.pool
+	s.pool = pool
+	s.poolMu.Unlock()
+	go func() {
+		time.Sleep(30 * time.Second)
+		old.Close()
+	}()
+	return nil
 }
 
 func Connect(ctx context.Context, databaseURL string, opts ...PoolConfig) (*Store, error) {
@@ -107,10 +150,10 @@ func retryUntil(ctx context.Context, maxWait, initialBackoff, maxBackoff time.Du
 	}
 }
 
-func (s *Store) Close() { s.pool.Close() }
+func (s *Store) Close() { s.currentPool().Close() }
 
 func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, schema)
+	_, err := s.currentPool().Exec(ctx, schema)
 	return err
 }
 
@@ -192,14 +235,14 @@ ON CONFLICT (id) DO NOTHING;
 
 func (s *Store) Cursor(ctx context.Context) (int64, error) {
 	var cursor int64
-	err := s.pool.QueryRow(ctx, `SELECT cursor_ledger FROM indexer_state WHERE id = 1`).Scan(&cursor)
+	err := s.currentPool().QueryRow(ctx, `SELECT cursor_ledger FROM indexer_state WHERE id = 1`).Scan(&cursor)
 	return cursor, err
 }
 
 // RecordProgress notes how far the indexer has read and when, so staleness is
 // observable rather than silent.
 func (s *Store) RecordProgress(ctx context.Context, cursor, chainTip int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		UPDATE indexer_state
 		SET cursor_ledger = $1,
 		    chain_tip = GREATEST(chain_tip, $2),
@@ -211,7 +254,7 @@ func (s *Store) RecordProgress(ctx context.Context, cursor, chainTip int64) erro
 // RecordGap notes that history was skipped because it aged out of the RPC's
 // retention window. The read model is incomplete across this range.
 func (s *Store) RecordGap(ctx context.Context, from, to int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		UPDATE indexer_state
 		SET last_gap_from = $1, last_gap_to = $2, last_gap_at = now()
 		WHERE id = 1`, from, to)
@@ -221,7 +264,7 @@ func (s *Store) RecordGap(ctx context.Context, from, to int64) error {
 // RecordReconcile notes when a reconciliation pass last ran and how many rows
 // it had to repair.
 func (s *Store) RecordReconcile(ctx context.Context, repairs int) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		UPDATE indexer_state
 		SET last_reconcile_at = now(), last_reconcile_repairs = $1
 		WHERE id = 1`, repairs)
@@ -246,7 +289,7 @@ type IndexerStatus struct {
 // IndexerStatus reports indexing progress and any skipped history.
 func (s *Store) IndexerStatus(ctx context.Context) (IndexerStatus, error) {
 	var st IndexerStatus
-	err := s.pool.QueryRow(ctx, `
+	err := s.currentPool().QueryRow(ctx, `
 		SELECT cursor_ledger, chain_tip, updated_at, last_gap_from, last_gap_to, last_gap_at,
 		       last_reconcile_at, last_reconcile_repairs
 		FROM indexer_state WHERE id = 1`,
@@ -266,14 +309,14 @@ func (s *Store) IndexerStatus(ctx context.Context) (IndexerStatus, error) {
 }
 
 func (s *Store) SetCursor(ctx context.Context, cursor int64) error {
-	_, err := s.pool.Exec(ctx, `UPDATE indexer_state SET cursor_ledger = $1 WHERE id = 1`, cursor)
+	_, err := s.currentPool().Exec(ctx, `UPDATE indexer_state SET cursor_ledger = $1 WHERE id = 1`, cursor)
 	return err
 }
 
 // Apply runs one event batch in a transaction so the cursor and the state it
 // reflects always commit together.
 func (s *Store) Apply(ctx context.Context, events []Applied, cursor int64) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.currentPool().Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -412,7 +455,7 @@ type SetGrantStatus struct {
 
 // ReconcileGrant overwrites a grant row with authoritative contract state.
 func (s *Store) ReconcileGrant(ctx context.Context, g Grant) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		INSERT INTO grants (grant_id, sponsor, beneficiary, institution, token,
 		                    term_amount, terms_total, next_term, status, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -433,7 +476,7 @@ func (s *Store) ReconcileGrant(ctx context.Context, g Grant) error {
 
 // ReconcileTerm overwrites a term row with authoritative contract state.
 func (s *Store) ReconcileTerm(ctx context.Context, t Term) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		INSERT INTO terms (grant_id, term_index, status, attested_at, release_after)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (grant_id, term_index) DO UPDATE SET
@@ -446,7 +489,7 @@ func (s *Store) ReconcileTerm(ctx context.Context, t Term) error {
 
 // ReconcileInstitution overwrites an institution row with contract state.
 func (s *Store) ReconcileInstitution(ctx context.Context, i Institution) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.currentPool().Exec(ctx, `
 		INSERT INTO institutions (address, payout, name, country, status, registered_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (address) DO UPDATE SET
@@ -472,7 +515,7 @@ func (s *Store) RecordActivity(ctx context.Context, ledger int64, txHash, contra
 	if eventXDR != "" {
 		xdrVal = &eventXDR
 	}
-	_, err = s.pool.Exec(ctx, `
+	_, err = s.currentPool().Exec(ctx, `
 		INSERT INTO activity (event_key, ledger, tx_hash, contract, event, payload, event_xdr)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (event_key) DO NOTHING`,
@@ -560,7 +603,7 @@ type InstitutionStats struct {
 // ----- queries ---------------------------------------------------------------
 
 func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
-	rows, err := s.pool.Query(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions ORDER BY registered_at DESC`)
+	rows, err := s.currentPool().Query(ctx, `SELECT address, payout, name, country, status, registered_at FROM institutions ORDER BY registered_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -578,7 +621,7 @@ func (s *Store) Institutions(ctx context.Context) ([]Institution, error) {
 
 func (s *Store) Institution(ctx context.Context, address string) (Institution, error) {
 	var i Institution
-	err := s.pool.QueryRow(ctx,
+	err := s.currentPool().QueryRow(ctx,
 		`SELECT address, payout, name, country, status, registered_at FROM institutions WHERE address = $1`, address,
 	).Scan(&i.Address, &i.Payout, &i.Name, &i.Country, &i.Status, &i.RegisteredAt)
 	return i, err
@@ -594,7 +637,7 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 		  AND ($2 = '' OR institution = $2)
 		  AND ($3 = '' OR status = $3)
 		ORDER BY grant_id DESC`
-	rows, err := s.pool.Query(ctx, sql, sponsor, institution, status)
+	rows, err := s.currentPool().Query(ctx, sql, sponsor, institution, status)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +655,7 @@ func (s *Store) Grants(ctx context.Context, sponsor, institution, status string)
 
 func (s *Store) Grant(ctx context.Context, grantID int64) (Grant, error) {
 	var g Grant
-	err := s.pool.QueryRow(ctx, `
+	err := s.currentPool().QueryRow(ctx, `
 		SELECT grant_id, sponsor, beneficiary, institution, token, term_amount, terms_total, next_term, status, created_at,
 		       CASE WHEN status = 'active' THEN term_amount * (terms_total - next_term) ELSE 0 END
 		FROM grants WHERE grant_id = $1`, grantID,
@@ -626,13 +669,13 @@ func (s *Store) Terms(ctx context.Context, grantID int64) ([]Term, error) {
 	var total int
 	var nextTerm int
 	var status string
-	if err := s.pool.QueryRow(ctx,
+	if err := s.currentPool().QueryRow(ctx,
 		`SELECT terms_total, next_term, status FROM grants WHERE grant_id = $1`, grantID,
 	).Scan(&total, &nextTerm, &status); err != nil {
 		return nil, err
 	}
 
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.currentPool().Query(ctx, `
 		SELECT grant_id, term_index, status, attested_at, release_after
 		FROM terms WHERE grant_id = $1 ORDER BY term_index`, grantID)
 	if err != nil {
@@ -674,7 +717,7 @@ func (s *Store) DueTerms(ctx context.Context, now int64, limit int) ([]DueTerm, 
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.currentPool().Query(ctx, `
 		SELECT g.grant_id, g.next_term, t.release_after, g.institution, g.term_amount, g.token
 		FROM grants g
 		JOIN terms t ON t.grant_id = g.grant_id AND t.term_index = g.next_term
@@ -704,7 +747,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.currentPool().Query(ctx, `
 		SELECT ledger, tx_hash, contract, event, payload, seen_at, event_xdr
 		FROM activity ORDER BY ledger DESC, seen_at DESC LIMIT $1`, limit)
 	if err != nil {
@@ -724,7 +767,7 @@ func (s *Store) Activity(ctx context.Context, limit int) ([]Activity, error) {
 
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
-	err := s.pool.QueryRow(ctx, `
+	err := s.currentPool().QueryRow(ctx, `
 		SELECT
 		  (SELECT COUNT(*) FROM institutions),
 		  (SELECT COUNT(*) FROM institutions WHERE status = 'verified'),
@@ -772,7 +815,7 @@ func (s *Store) CachedStats(ctx context.Context, ttl time.Duration) (Stats, erro
 // that looks like a real (empty) school.
 func (s *Store) InstitutionStats(ctx context.Context, address string) (InstitutionStats, error) {
 	var exists string
-	if err := s.pool.QueryRow(ctx, `SELECT address FROM institutions WHERE address = $1`, address).Scan(&exists); err != nil {
+	if err := s.currentPool().QueryRow(ctx, `SELECT address FROM institutions WHERE address = $1`, address).Scan(&exists); err != nil {
 		return InstitutionStats{}, err
 	}
 
@@ -784,7 +827,7 @@ func (s *Store) InstitutionStats(ctx context.Context, address string) (Instituti
 		termsDisputed int
 		totalReleased int64
 	)
-	err := s.pool.QueryRow(ctx, `
+	err := s.currentPool().QueryRow(ctx, `
 		SELECT
 			COUNT(DISTINCT g.grant_id),
 			COUNT(t.term_index),

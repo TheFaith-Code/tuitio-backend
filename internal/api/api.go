@@ -32,6 +32,7 @@ type Server struct {
 	broker        *activity.Broker
 	readyMaxStale time.Duration
 	statsCacheTTL time.Duration
+	reload        func() error
 }
 
 func New(st *store.Store) *Server {
@@ -61,6 +62,11 @@ func (s *Server) SetActivityBroker(b *activity.Broker) *Server {
 	return s
 }
 
+func (s *Server) SetReloadFunc(reload func() error) *Server {
+	s.reload = reload
+	return s
+}
+
 // route is one method+pattern+handler binding. Keeping the full list in one
 // place lets routesMux register them and the OpenAPI drift test enumerate the
 // exact set that must appear in the spec.
@@ -87,7 +93,20 @@ func (s *Server) routes() []route {
 		{"GET", "/api/stats", s.stats},
 		{"GET", "/api/indexer", s.indexer},
 		{"GET", "/openapi.json", s.openapi},
+		{"POST", "/admin/reload", s.reloadConfig},
 	}
+}
+
+func (s *Server) reloadConfig(w http.ResponseWriter, r *http.Request) {
+	if s.reload == nil {
+		writeError(w, http.StatusServiceUnavailable, "config reload is disabled")
+		return
+	}
+	if err := s.reload(); err != nil {
+		writeInternal(w, r, "reload config", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
 }
 
 // routesMux builds the route table without the metrics wrapper, so tests can

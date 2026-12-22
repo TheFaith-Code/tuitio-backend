@@ -40,6 +40,10 @@ var (
 		Help:    "API request latency in seconds, labelled by method and status code.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
 	}, []string{"method", "code"})
+	tlsPinMismatches = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "tuitio_stellar_rpc_tls_pin_mismatches_total",
+		Help: "Total number of Stellar RPC TLS certificate pin mismatches.",
+	})
 )
 
 func init() {
@@ -49,7 +53,14 @@ func init() {
 		httpInFlight,
 		httpRequestsTotal,
 		httpRequestDuration,
+		tlsPinMismatches,
 	)
+}
+
+// RecordTLSPinMismatch increments the alertable Stellar RPC pin mismatch
+// counter used by Prometheus alerting rules.
+func RecordTLSPinMismatch() {
+	tlsPinMismatches.Inc()
 }
 
 // SetIndexerLag records how far the indexer is behind. A negative lag (the

@@ -185,6 +185,16 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/admin/reload": map[string]any{
+			"post": map[string]any{
+				"summary":     "Reload runtime configuration",
+				"operationId": "reloadConfig",
+				"responses": map[string]any{
+					"200": responseRef("Status"),
+					"503": errorResponse(),
+				},
+			},
+		},
 	}
 }
 
